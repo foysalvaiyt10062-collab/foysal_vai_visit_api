@@ -112,7 +112,7 @@ def oauth(uid, pwd):
                 "response_type": "token",
                 "uid": int(uid)
             },
-            verify=False, timeout=15
+            verify=False, timeout=10
         )
     except Exception:
         return None
@@ -175,7 +175,7 @@ def get_jwt(uid, pwd):
                 "X-Unity-Version": "2018.4.12f1"
             },
             data=enc(b'Yg&tc%DEuh6%Zc^8', b'6oyZDr22E3ychjM%', pb(P)),
-            verify=False, timeout=15
+            verify=False, timeout=10
         )
     except Exception:
         return None
@@ -207,7 +207,7 @@ async def visit(session, token, server, uid):
     }
     p = enc(b'Yg&tc%DEuh6%Zc^8', b'6oyZDr22E3ychjM%', pb({1: int(uid), 2: 7}))
     try:
-        async with session.post(server + "/GetPlayerPersonalShow", headers=H, data=p, ssl=False, timeout=10) as r:
+        async with session.post(server + "/GetPlayerPersonalShow", headers=H, data=p, ssl=False, timeout=8) as r:
             return r.status
     except Exception:
         return 0
@@ -218,7 +218,7 @@ async def send_all(tokens, target, multiplier=10):
 
     total_visits = len(tokens) * multiplier
     connector = aiohttp.TCPConnector(limit=100)
-    timeout = aiohttp.ClientTimeout(total=45)
+    timeout = aiohttp.ClientTimeout(total=25)
     ok = 0
 
     async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
@@ -234,21 +234,39 @@ async def send_all(tokens, target, multiplier=10):
 
     return {"total": total_visits, "success": ok, "failed": total_visits - ok}
 
-# ---------- Token loader (File based) ----------
-def load_tokens_from_file():
-    tokens = []
+# ---------- Optimized Token Loader (Parallel) ----------
+async def get_single_token(uid, pwd):
+    loop = asyncio.get_running_loop()
+    # থ্রেড পুলে সিঙ্ক্রোনাস লগইন কল হবে
+    return await loop.run_in_executor(None, get_jwt, uid, pwd)
+
+async def load_tokens_async():
+    tasks = []
+    valid_accounts = []
+    
     for item in ACCOUNTS_LIST:
         item = item.strip()
         if not item or ":" not in item:
             continue
         uid, pwd = item.split(":", 1)
-        uid = uid.strip()
-        pwd = pwd.strip()
+        uid, pwd = uid.strip(), pwd.strip()
         if not uid or not pwd:
             continue
-        res = get_jwt(uid, pwd)
+        valid_accounts.append((uid, pwd))
+        tasks.append(get_single_token(uid, pwd))
+    
+    if not tasks:
+        return []
+
+    # সবগুলো অ্যাকাউন্টে একসাথে (Parallel) লগইন হবে
+    results = await asyncio.gather(*tasks)
+    
+    tokens = []
+    for i, res in enumerate(results):
         if res:
+            uid = valid_accounts[i][0]
             tokens.append((uid, res[0], res[1]))
+            
     return tokens
 
 # ---------- Flask routes ----------
@@ -258,15 +276,14 @@ def home():
         "api": "FOYSAL BOT API",
         "status": "running",
         "endpoints": {
-            "GET /visit?uid=<TARGET_UID>&mult=10": "Trigger visits",
-            "POST /visit  body={\"uid\":\"...\",\"mult\":10}": "Trigger visits"
+            "GET /visit?uid=<TARGET_UID>&mult=1": "Trigger visits"
         }
     })
 
 @app.route("/visit", methods=["GET", "POST"])
 def handle_visit():
     target = request.args.get("uid")
-    mult_raw = request.args.get("mult", "10")
+    mult_raw = request.args.get("mult", "1")
 
     if request.method == "POST" and request.is_json:
         body = request.get_json(silent=True) or {}
@@ -280,22 +297,13 @@ def handle_visit():
         multiplier = int(mult_raw)
         if multiplier < 1:
             multiplier = 1
-        if multiplier > 50:  
-            multiplier = 50
+        if multiplier > 20:  
+            multiplier = 20
     except (ValueError, TypeError):
-        multiplier = 10
+        multiplier = 1
 
     try:
-        tokens = load_tokens_from_file()
-    except Exception as e:
-        return jsonify({"error": f"Token load failed: {e}"}), 500
-
-    if not tokens:
-        return jsonify({
-            "error": "কোনো টোকেন নেই। config.py ফাইলে আইডি-পাসওয়ার্ড চেক করুন।"
-        }), 500
-
-    try:
+        # Vercel-এ ইভেন্ট লুপ সেটআপ
         try:
             loop = asyncio.get_event_loop()
             if loop.is_closed():
@@ -304,12 +312,21 @@ def handle_visit():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
 
+        # প্যারালাল টোকেন লোড এবং ভিজিট পাঠানো
+        tokens = asyncio.run(load_tokens_async())
+
+        if not tokens:
+            return jsonify({
+                "error": "কোনো টোকেন পাওয়া যায়নি। config.py ফাইলে আইডি-পাসওয়ার্ড চেক করুন অথবা অ্যাকাউন্টগুলো ব্লকড।"
+            }), 500
+
         result = asyncio.run(send_all(tokens, str(target), multiplier=multiplier))
+        
         return jsonify({
             "status": "success",
             "target": str(target),
             "multiplier": multiplier,
-            "tokens": len(tokens),
+            "active_tokens": len(tokens),
             **result
         })
     except Exception as e:
